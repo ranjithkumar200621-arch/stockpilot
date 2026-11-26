@@ -27,7 +27,7 @@ def cents(raw):
 
 def create_app(config=None):
     app = Flask(__name__)
-    app.config.update(SECRET_KEY=os.environ.get('SECRET_KEY', 'dev-only-change-me'), DATABASE=os.environ.get('DATABASE', str(Path(__file__).with_name('stockpilot.db'))))
+    app.config.update(SECRET_KEY=os.environ.get('SECRET_KEY', 'dev-only-change-me'), DATABASE=os.environ.get('DATABASE', str(Path(__file__).with_name('stockpilot.db'))), CURRENCY_SYMBOL=os.environ.get('CURRENCY_SYMBOL', '$'))
     if config:
         app.config.update(config)
 
@@ -54,7 +54,7 @@ def create_app(config=None):
 
     @app.context_processor
     def helpers():
-        return {'csrf': session.get('csrf'), 'money': lambda value: f'${value / 100:,.2f}'}
+        return {'csrf': session.get('csrf'), 'money': lambda value: f"{app.config['CURRENCY_SYMBOL']}{value / 100:,.2f}"}
 
     @app.get('/')
     def dashboard():
@@ -103,13 +103,53 @@ def create_app(config=None):
         movements = db().execute('SELECT * FROM movements WHERE product_id=? ORDER BY id DESC LIMIT 20', (product_id,)).fetchall()
         return render_template('product.html', product=item, movements=movements)
 
+    @app.post('/products/<int:product_id>/edit')
+    def edit_product(product_id):
+        name = request.form.get('name', '').strip()
+        category = request.form.get('category', '').strip()
+        try:
+            price = cents(request.form['price'])
+            cost = cents(request.form['cost'])
+            reorder = int(request.form['reorder_level'])
+            if not name or not category or reorder < 0:
+                raise ValueError('Complete every field with valid values.')
+        except (ValueError, KeyError) as exc:
+            flash(str(exc))
+            return redirect(url_for('product', product_id=product_id))
+        with db():
+            updated = db().execute('UPDATE products SET name=?,category=?,price_cents=?,cost_cents=?,reorder_level=? WHERE id=?',
+                                   (name, category, price, cost, reorder, product_id))
+            if updated.rowcount == 0:
+                abort(404)
+        return redirect(url_for('product', product_id=product_id))
+
+    @app.post('/products/<int:product_id>/adjust')
+    def adjust_stock(product_id):
+        try:
+            quantity = int(request.form['change'])
+            reason = request.form['reason'].strip()
+            if quantity == 0 or not reason:
+                raise ValueError
+        except (ValueError, KeyError):
+            abort(400)
+        now = datetime.now(timezone.utc).isoformat()
+        with db():
+            updated = db().execute('UPDATE products SET stock=stock+? WHERE id=? AND stock+?>=0',
+                                   (quantity, product_id, quantity))
+            if updated.rowcount == 0:
+                flash('Adjustment exceeds available stock or product is missing.')
+                return redirect(url_for('product', product_id=product_id))
+            db().execute('INSERT INTO movements(product_id,change,reason,created_at) VALUES(?,?,?,?)',
+                         (product_id, quantity, reason, now))
+        return redirect(url_for('product', product_id=product_id))
+
     @app.post('/products/<int:product_id>/restock')
     def restock(product_id):
         try:
             quantity = int(request.form['quantity'])
             if quantity <= 0:
                 raise ValueError
-        except ValueError:
+        except (ValueError, KeyError):
             abort(400)
         now = datetime.now(timezone.utc).isoformat()
         with db():
